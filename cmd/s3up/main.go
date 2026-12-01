@@ -13,6 +13,9 @@
 //   -prefix     optional object key prefix prepended to relative paths
 //   -workers    concurrent uploads (default 64)
 //   -retries    per-file attempts (default 5)
+//   -timeout    request timeout seconds (default 60)
+//   -force      skip HEAD check, always PUT (default false)
+//   -failed     file to record failed keys (default s3up-failed.txt)
 //
 // Output: one progress line every 5s; Ctrl-C stops cleanly.
 // Exit codes: 0 all done, 1 config error, 2 some files failed.
@@ -41,9 +44,9 @@ import (
 )
 
 type task struct {
-	rel    string // relative path = object key
-	abs    string
-	size   int64
+	rel  string // relative path = object key
+	abs  string
+	size int64
 }
 
 func main() {
@@ -57,6 +60,8 @@ func main() {
 	workers := flag.Int("workers", 64, "concurrent uploads")
 	retries := flag.Int("retries", 5, "per-file attempts")
 	timeout := flag.Int("timeout", 60, "request timeout seconds")
+	force := flag.Bool("force", false, "skip HEAD check, always PUT")
+	failedPath := flag.String("failed", "s3up-failed.txt", "file to record failed keys")
 	flag.Parse()
 
 	bad := func(msg string) {
@@ -66,6 +71,9 @@ func main() {
 	}
 	if *src == "" || *endpoint == "" || *bucket == "" || *ak == "" || *sk == "" {
 		bad("-src, -endpoint, -bucket, -ak, -sk are required")
+	}
+	if *workers < 1 {
+		bad("-workers must be >= 1")
 	}
 	st, err := os.Stat(*src)
 	if err != nil || !st.IsDir() {
@@ -79,6 +87,12 @@ func main() {
 	if keyPfx != "" && !strings.HasSuffix(keyPfx, "/") {
 		keyPfx += "/"
 	}
+
+	failedFile, err := os.Create(*failedPath)
+	if err != nil {
+		bad(fmt.Sprintf("cannot create failed log %s: %v", *failedPath, err))
+	}
+	defer failedFile.Close()
 
 	cli := newClient(*endpoint, *region, *ak, *sk, *workers, *timeout)
 
@@ -111,38 +125,40 @@ func main() {
 		}
 	}()
 
-	// stage 1: walk
-	var tasks []task
-	werr := filepath.WalkDir(absSrc, func(p string, d os.DirEntry, err error) error {
-		if err != nil {
-			return err
-		}
-		if d.IsDir() {
+	// streaming walk -> upload pool. No full in-memory task list: this is what
+	// makes 40M files possible with constant memory.
+	tasksCh := make(chan task, *workers*4)
+	go func() {
+		defer close(tasksCh)
+		werr := filepath.WalkDir(absSrc, func(p string, d os.DirEntry, err error) error {
+			if err != nil {
+				return err
+			}
+			if d.IsDir() || !d.Type().IsRegular() {
+				return nil
+			}
+			info, ierr := d.Info()
+			if ierr != nil {
+				return nil // vanished mid-walk
+			}
+			rel, rerr := filepath.Rel(absSrc, p)
+			if rerr != nil {
+				return nil
+			}
+			rel = filepath.ToSlash(rel)
+			scanned.Add(1)
+			select {
+			case tasksCh <- task{rel: rel, abs: p, size: info.Size()}:
+			case <-ctx.Done():
+				return ctx.Err()
+			}
 			return nil
+		})
+		if werr != nil && ctx.Err() == nil {
+			fmt.Fprintf(os.Stderr, "walk error: %v\n", werr)
 		}
-		if !d.Type().IsRegular() {
-			return nil
-		}
-		info, ierr := d.Info()
-		if ierr != nil {
-			return nil // vanished mid-walk
-		}
-		rel, rerr := filepath.Rel(absSrc, p)
-		if rerr != nil {
-			return nil
-		}
-		rel = filepath.ToSlash(rel)
-		tasks = append(tasks, task{rel: rel, abs: p, size: info.Size()})
-		return nil
-	})
-	if werr != nil {
-		bad("walk: " + werr.Error())
-	}
-	scanned.Store(int64(len(tasks)))
-	fmt.Printf("scanned %d files under %s\n", len(tasks), absSrc)
+	}()
 
-	// stage 2: upload pool
-	tasksCh := make(chan task, 512)
 	var wg sync.WaitGroup
 	for i := 0; i < *workers; i++ {
 		wg.Add(1)
@@ -150,7 +166,7 @@ func main() {
 			defer wg.Done()
 			for t := range tasksCh {
 				key := keyPfx + t.rel
-				n := uploadOne(ctx, cli, *bucket, key, t.abs, t.size, *retries, &retried)
+				n := uploadOne(ctx, cli, *bucket, key, t.abs, t.size, *retries, &retried, *force)
 				switch n {
 				case 0:
 					uploaded.Add(1)
@@ -160,8 +176,9 @@ func main() {
 				case 2:
 					failed.Add(1)
 					fmt.Fprintf(os.Stderr, "FAILED %s\n", t.rel)
+					fmt.Fprintln(failedFile, t.rel)
 				case 3:
-					// canceled: stop consuming
+					// canceled: stop consuming, drain so the scanner can exit
 					for range tasksCh {
 					}
 					return
@@ -169,16 +186,6 @@ func main() {
 			}
 		}()
 	}
-
-feed:
-	for _, t := range tasks {
-		select {
-		case tasksCh <- t:
-		case <-ctx.Done():
-			break feed
-		}
-	}
-	close(tasksCh)
 	wg.Wait()
 	close(done)
 
@@ -187,26 +194,29 @@ feed:
 	if sec > 0 {
 		rate = float64(uploaded.Load()) / sec
 	}
-	fmt.Printf("\ndone in %s: uploaded=%d skipped=%d failed=%d retry=%d (%.1f MiB, %.0f obj/s)\n",
-		time.Since(t0).Round(time.Second), uploaded.Load(), skipped.Load(),
+	fmt.Printf("\ndone in %s: scanned=%d uploaded=%d skipped=%d failed=%d retry=%d (%.1f MiB, %.0f obj/s)\n",
+		time.Since(t0).Round(time.Second), scanned.Load(), uploaded.Load(), skipped.Load(),
 		failed.Load(), retried.Load(), float64(bytesUp.Load())/1024/1024, rate)
 	if failed.Load() > 0 {
+		fmt.Fprintf(os.Stderr, "failed keys written to %s\n", *failedPath)
 		os.Exit(2)
 	}
 }
 
 // uploadOne returns 0=uploaded, 1=skipped(exists, same size), 2=failed, 3=canceled.
-func uploadOne(ctx context.Context, cli *s3.Client, bucket, key, path string, size int64, retries int, retried *atomic.Int64) int {
-	// HEAD: skip when present with same size
-	out, err := cli.HeadObject(ctx, &s3.HeadObjectInput{Bucket: aws.String(bucket), Key: aws.String(key)})
-	if err == nil {
-		if out.ContentLength != nil && *out.ContentLength == size {
-			return 1
+func uploadOne(ctx context.Context, cli *s3.Client, bucket, key, path string, size int64, retries int, retried *atomic.Int64, force bool) int {
+	if !force {
+		// HEAD: skip when present with same size
+		out, err := cli.HeadObject(ctx, &s3.HeadObjectInput{Bucket: aws.String(bucket), Key: aws.String(key)})
+		if err == nil {
+			if out.ContentLength != nil && *out.ContentLength == size {
+				return 1
+			}
+			// exists but size differs: fall through to PUT (overwrite)
+		} else if !retryable(err) && !isNotFound(err) {
+			// non-retryable HEAD failure (e.g. access denied): treat as failure
+			return 2
 		}
-		// exists but size differs: fall through to PUT (overwrite)
-	} else if !retryable(err) && !isNotFound(err) {
-		// non-retryable HEAD failure (e.g. access denied): treat as failure
-		return 2
 	}
 
 	var body []byte
@@ -227,19 +237,19 @@ func uploadOne(ctx context.Context, cli *s3.Client, bucket, key, path string, si
 			return 2
 		}
 		body = data
-		_, err = cli.PutObject(ctx, &s3.PutObjectInput{
+		_, perr := cli.PutObject(ctx, &s3.PutObjectInput{
 			Bucket:        aws.String(bucket),
 			Key:           aws.String(key),
 			Body:          byteReader(body),
 			ContentLength: aws.Int64(int64(len(body))),
 		})
-		if err == nil {
+		if perr == nil {
 			return 0
 		}
-		if !retryable(err) {
+		if !retryable(perr) {
 			return 2
 		}
-		lastErr = err
+		lastErr = perr
 	}
 	if lastErr != nil {
 		fmt.Fprintf(os.Stderr, "  err: %s: %v\n", key, lastErr)
