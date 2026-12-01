@@ -7,6 +7,7 @@ no key = CreateBucket. GET on /<bucket> (no key) = ListObjectsV2.
 """
 import re
 import sys
+import hashlib
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 BUCKET = "dev-industai-app"
@@ -41,7 +42,7 @@ class Handler(BaseHTTPRequestHandler):
         body = OBJECTS[key]
         self.send_response(200)
         self.send_header("Content-Length", str(len(body)))
-        self.send_header("ETag", '"mock"')
+        self.send_header("ETag", '"%s"' % hashlib.md5(body).hexdigest())
         self.end_headers()
 
     def do_PUT(self):
@@ -60,7 +61,7 @@ class Handler(BaseHTTPRequestHandler):
             return
         OBJECTS[key] = body
         self.send_response(200)
-        self.send_header("ETag", '"mock"')
+        self.send_header("ETag", '"%s"' % hashlib.md5(body).hexdigest())
         self.send_header("Content-Length", "0")
         self.end_headers()
 

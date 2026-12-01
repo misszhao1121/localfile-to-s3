@@ -22,7 +22,10 @@
 package main
 
 import (
+	"bufio"
 	"context"
+	"crypto/md5"
+	"encoding/hex"
 	"errors"
 	"flag"
 	"fmt"
@@ -31,6 +34,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -49,41 +53,145 @@ type task struct {
 	size int64
 }
 
+// loadConf reads a rustfs-migrate style key = value file (comments, quotes OK).
+func loadConf(path string) (map[string]string, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	kv := map[string]string{}
+	sc := bufio.NewScanner(f)
+	sc.Buffer(make([]byte, 64*1024), 1024*1024)
+	for sc.Scan() {
+		line := strings.TrimSpace(sc.Text())
+		if line == "" || strings.HasPrefix(line, "#") {
+			continue
+		}
+		if i := strings.Index(line, "#"); i > 0 && !strings.HasPrefix(line, "http") {
+			line = strings.TrimSpace(line[:i])
+		}
+		eq := strings.Index(line, "=")
+		if eq <= 0 {
+			continue
+		}
+		key := strings.ToLower(strings.TrimSpace(line[:eq]))
+		val := strings.Trim(strings.TrimSpace(line[eq+1:]), `"'`)
+		kv[key] = val
+	}
+	return kv, sc.Err()
+}
+
+// flagSet reports whether the user explicitly provided the flag.
+func flagSet(name string) bool {
+	found := false
+	flag.Visit(func(f *flag.Flag) {
+		if f.Name == name {
+			found = true
+		}
+	})
+	return found
+}
+
 func main() {
+	confPath := flag.String("conf", "", "rustfs-migrate config.conf to reuse (flags override)")
 	src := flag.String("src", "", "local source directory")
 	endpoint := flag.String("endpoint", "", "S3 endpoint (http://host:port)")
 	bucket := flag.String("bucket", "", "target bucket")
 	ak := flag.String("ak", os.Getenv("S3UP_AK"), "access key (or env S3UP_AK)")
 	sk := flag.String("sk", os.Getenv("S3UP_SK"), "secret key (or env S3UP_SK)")
-	region := flag.String("region", "us-east-1", "region string")
+	region := flag.String("region", "", "region string (default us-east-1)")
 	prefix := flag.String("prefix", "", "optional key prefix")
-	workers := flag.Int("workers", 64, "concurrent uploads")
-	retries := flag.Int("retries", 5, "per-file attempts")
-	timeout := flag.Int("timeout", 60, "request timeout seconds")
+	workers := flag.Int("workers", 0, "concurrent uploads (default 64)")
+	retries := flag.Int("retries", 0, "per-file attempts (default 5)")
+	timeout := flag.Int("timeout", 0, "request timeout seconds (default 60)")
 	force := flag.Bool("force", false, "skip HEAD check, always PUT")
 	failedPath := flag.String("failed", "s3up-failed.txt", "file to record failed keys")
 	flag.Parse()
 
-	bad := func(msg string) {
+	// early fatal helper (usable anywhere in main)
+	badInit := func(msg string) {
 		fmt.Fprintln(os.Stderr, "error:", msg)
-		fmt.Fprintln(os.Stderr, "usage: s3up -src /data/dir -endpoint http://host:9000 -bucket mybucket -ak KEY -sk SECRET")
 		os.Exit(1)
 	}
-	if *src == "" || *endpoint == "" || *bucket == "" || *ak == "" || *sk == "" {
-		bad("-src, -endpoint, -bucket, -ak, -sk are required")
+
+	// base values from config file (when -conf given), flags override
+	kv := map[string]string{}
+	if *confPath != "" {
+		var confErr error
+		kv, confErr = loadConf(*confPath)
+		if confErr != nil {
+			badInit(fmt.Sprintf("read -conf: %v", confErr))
+		}
 	}
-	if *workers < 1 {
-		bad("-workers must be >= 1")
+	pick := func(flagVal string, set bool, key, fallback string) string {
+		if set && flagVal != "" {
+			return flagVal
+		}
+		if v, ok := kv[key]; ok && v != "" {
+			return v
+		}
+		return fallback
 	}
-	st, err := os.Stat(*src)
+	pickInt := func(flagVal int, set bool, key string, fallback int) int {
+		if set {
+			return flagVal
+		}
+		if v, ok := kv[key]; ok {
+			if n, aerr := strconv.Atoi(v); aerr == nil && n > 0 {
+				return n
+			}
+		}
+		return fallback
+	}
+
+	srcV := pick(*src, flagSet("src"), "source_root", "")
+	endpointV := pick(*endpoint, flagSet("endpoint"), "endpoint", "")
+	bucketV := pick(*bucket, flagSet("bucket"), "bucket", "")
+	akV := pick(*ak, flagSet("ak"), "access_key", os.Getenv("S3UP_AK"))
+	skV := pick(*sk, flagSet("sk"), "secret_key", os.Getenv("S3UP_SK"))
+	regionV := pick(*region, flagSet("region"), "region", "us-east-1")
+	prefixV := pick(*prefix, flagSet("prefix"), "prefix", "")
+	workersV := pickInt(*workers, flagSet("workers"), "workers", 64)
+	retriesV := pickInt(*retries, flagSet("retries"), "max_retries", 5)
+	timeoutV := pickInt(*timeout, flagSet("timeout"), "http_timeout_sec", 60)
+
+	bad := func(msg string) {
+		fmt.Fprintln(os.Stderr, "error:", msg)
+		fmt.Fprintln(os.Stderr, "usage: s3up -conf config.conf   (or)   s3up -src DIR -endpoint http://host:9000 -bucket B -ak KEY -sk SECRET")
+		os.Exit(1)
+	}
+	if srcV == "" || endpointV == "" || bucketV == "" || akV == "" || skV == "" {
+		missing := []string{}
+		if srcV == "" {
+			missing = append(missing, "-src/source_root")
+		}
+		if endpointV == "" {
+			missing = append(missing, "-endpoint")
+		}
+		if bucketV == "" {
+			missing = append(missing, "-bucket")
+		}
+		if akV == "" {
+			missing = append(missing, "-ak")
+		}
+		if skV == "" {
+			missing = append(missing, "-sk")
+		}
+		bad("missing: " + strings.Join(missing, ", "))
+	}
+	if workersV < 1 {
+		workersV = 64
+	}
+	st, err := os.Stat(srcV)
 	if err != nil || !st.IsDir() {
-		bad(fmt.Sprintf("-src %s is not a directory", *src))
+		bad(fmt.Sprintf("-src %s is not a directory", srcV))
 	}
-	absSrc, err := filepath.Abs(*src)
+	absSrc, err := filepath.Abs(srcV)
 	if err != nil {
 		bad(err.Error())
 	}
-	keyPfx := *prefix
+	keyPfx := prefixV
 	if keyPfx != "" && !strings.HasSuffix(keyPfx, "/") {
 		keyPfx += "/"
 	}
@@ -94,10 +202,13 @@ func main() {
 	}
 	defer failedFile.Close()
 
-	cli := newClient(*endpoint, *region, *ak, *sk, *workers, *timeout)
+	cli := newClient(endpointV, regionV, akV, skV, workersV, timeoutV)
 
 	ctx, stop := signalCtx()
 	defer stop()
+
+	fmt.Printf("s3up: %s -> %s bucket %s (workers=%d, retries=%d, force=%v)\n",
+		absSrc, endpointV, bucketV, workersV, retriesV, *force)
 
 	t0 := time.Now()
 	var scanned, uploaded, skipped, failed, bytesUp, retried atomic.Int64
@@ -127,7 +238,7 @@ func main() {
 
 	// streaming walk -> upload pool. No full in-memory task list: this is what
 	// makes 40M files possible with constant memory.
-	tasksCh := make(chan task, *workers*4)
+	tasksCh := make(chan task, workersV*4)
 	go func() {
 		defer close(tasksCh)
 		werr := filepath.WalkDir(absSrc, func(p string, d os.DirEntry, err error) error {
@@ -160,13 +271,13 @@ func main() {
 	}()
 
 	var wg sync.WaitGroup
-	for i := 0; i < *workers; i++ {
+	for i := 0; i < workersV; i++ {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
 			for t := range tasksCh {
 				key := keyPfx + t.rel
-				n := uploadOne(ctx, cli, *bucket, key, t.abs, t.size, *retries, &retried, *force)
+				n := uploadOne(ctx, cli, bucketV, key, t.abs, t.size, retriesV, &retried, *force)
 				switch n {
 				case 0:
 					uploaded.Add(1)
@@ -203,18 +314,39 @@ func main() {
 	}
 }
 
-// uploadOne returns 0=uploaded, 1=skipped(exists, same size), 2=failed, 3=canceled.
+// uploadOne returns 0=uploaded, 1=skipped(identical), 2=failed, 3=canceled.
+//
+// Skip logic (unless force): HEAD the key, then
+//   - missing              -> PUT
+//   - size differs         -> PUT
+//   - size equal + ETag == local MD5 (or ETag unreadable) -> SKIP
+//   - size equal + ETag != MD5 (multipart ETags can't be compared) -> PUT
 func uploadOne(ctx context.Context, cli *s3.Client, bucket, key, path string, size int64, retries int, retried *atomic.Int64, force bool) int {
 	if !force {
-		// HEAD: skip when present with same size
 		out, err := cli.HeadObject(ctx, &s3.HeadObjectInput{Bucket: aws.String(bucket), Key: aws.String(key)})
 		if err == nil {
-			if out.ContentLength != nil && *out.ContentLength == size {
-				return 1
+			remoteSize := int64(-1)
+			if out.ContentLength != nil {
+				remoteSize = *out.ContentLength
 			}
-			// exists but size differs: fall through to PUT (overwrite)
+			if remoteSize == size {
+				etag := strings.Trim(aws.ToString(out.ETag), `"`)
+				if etag == "" || strings.Contains(etag, "-") {
+					// no ETag, or multipart upload ETag (not content MD5):
+					// cannot verify content; fall back to size-only skip
+					return 1
+				}
+				localMD5, merr := fileMD5(path, size)
+				if merr != nil {
+					return 2
+				}
+				if strings.EqualFold(etag, localMD5) {
+					return 1 // identical content
+				}
+				// same size, different content: re-upload (overwrite)
+			}
+			// missing or size differs: PUT below
 		} else if !retryable(err) && !isNotFound(err) {
-			// non-retryable HEAD failure (e.g. access denied): treat as failure
 			return 2
 		}
 	}
@@ -258,6 +390,20 @@ func uploadOne(ctx context.Context, cli *s3.Client, bucket, key, path string, si
 }
 
 func byteReader(b []byte) io.Reader { return strings.NewReader(string(b)) }
+
+// fileMD5 streams the file and returns the lowercase hex MD5.
+func fileMD5(path string, size int64) (string, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return "", err
+	}
+	defer f.Close()
+	h := md5.New()
+	if _, err := io.Copy(h, f); err != nil {
+		return "", err
+	}
+	return hex.EncodeToString(h.Sum(nil)), nil
+}
 
 func newClient(endpoint, region, ak, sk string, workers, timeoutSec int) *s3.Client {
 	awsCfg, err := config.LoadDefaultConfig(context.Background(),
