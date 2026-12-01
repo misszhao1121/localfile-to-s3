@@ -153,7 +153,7 @@ func runCount(ctx context.Context, cfg *Config, st *Store) error {
 					stat.bytes += *o.Size
 				}
 			}
-			objsSeen.Store(atomic.LoadInt64(&stat.count)) // per-worker rough
+			objsSeen.Add(int64(len(out.Contents))) // global cumulative display
 			if out.IsTruncated == nil || !*out.IsTruncated {
 				break
 			}
